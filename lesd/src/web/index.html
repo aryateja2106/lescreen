@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>LeScreen Fleet</title>
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0; padding: 0;
+            background: #000; color: #f5f5f5;
+            font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+            min-height: 100dvh;
+        }
+        header {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 16px 20px; border-bottom: 1px solid #1a1a1a;
+            position: sticky; top: 0; background: #000; z-index: 2;
+        }
+        header h1 { font-size: 18px; font-weight: 600; margin: 0; }
+        header .count { color: #888; font-size: 13px; margin-left: 8px; }
+        header button {
+            background: #fff; color: #000; border: 0; border-radius: 999px;
+            padding: 8px 14px; font-weight: 600; font-size: 14px; cursor: pointer;
+        }
+        main { padding: 16px 12px 96px; }
+        .card {
+            background: #0e0e0e; border: 1px solid #1f1f1f; border-radius: 14px;
+            padding: 14px 16px; margin-bottom: 10px;
+        }
+        .card .row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+        .card h2 { font-size: 17px; margin: 0 0 4px; font-weight: 600; }
+        .card .meta { color: #999; font-size: 13px; display: flex; gap: 8px; flex-wrap: wrap; }
+        .badge { background: #1a1a1a; padding: 2px 8px; border-radius: 6px; font-size: 12px; color: #ccc; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+        .dot.online { background: #2ecc71; }
+        .dot.stale  { background: #f39c12; }
+        .dot.unknown { background: #555; }
+        .empty { color: #666; text-align: center; padding: 80px 20px; }
+        .modal-backdrop {
+            display: none; position: fixed; inset: 0; background: rgba(0,0,0,.7);
+            align-items: center; justify-content: center; padding: 16px; z-index: 10;
+        }
+        .modal-backdrop.show { display: flex; }
+        .modal {
+            background: #0a0a0a; border: 1px solid #222; border-radius: 16px;
+            padding: 18px; width: 100%; max-width: 420px; max-height: 90dvh; overflow-y: auto;
+        }
+        .modal h2 { margin: 0 0 8px; font-size: 18px; }
+        .modal .code { font: 22px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; padding: 10px 0; color: #fff; }
+        .modal pre { background: #050505; border: 1px solid #1a1a1a; border-radius: 8px; padding: 10px; white-space: pre; overflow-x: auto; font: 11px/1 ui-monospace, monospace; color: #ddd; }
+        .modal .qr { font: 10px/0.5 ui-monospace, monospace; white-space: pre; color: #fff; background: #000; padding: 8px; border-radius: 8px; overflow: auto; }
+        .modal button { background: #fff; color: #000; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+        .modal .close { background: #1a1a1a; color: #ccc; }
+        .modal .actions { display: flex; gap: 8px; margin-top: 12px; justify-content: flex-end; }
+        .err { color: #ff6b6b; font-size: 13px; margin-top: 8px; }
+    </style>
+</head>
+<body>
+    <header>
+        <div><h1>LeScreen Fleet<span class="count" id="count"></span></h1></div>
+        <button id="addBtn">Add machine</button>
+    </header>
+    <main id="main">
+        <div class="empty" id="empty">Loading fleet…</div>
+    </main>
+
+    <div class="modal-backdrop" id="modal">
+        <div class="modal">
+            <h2>Pair a new machine</h2>
+            <div>Code</div>
+            <div class="code" id="m-code">—</div>
+            <div>Run this on the target machine:</div>
+            <pre id="m-curl">—</pre>
+            <div>Or scan with the agent app:</div>
+            <div class="qr" id="m-qr">—</div>
+            <div class="err" id="m-err"></div>
+            <div class="actions">
+                <button class="close" id="m-close">Close</button>
+                <button id="m-copy">Copy command</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function adminSecret() {
+            const m = (location.hash || "").match(/secret=([^&]+)/);
+            if (m) {
+                try { localStorage.setItem("lesd_admin", decodeURIComponent(m[1])); } catch (e) {}
+                return decodeURIComponent(m[1]);
+            }
+            try { return localStorage.getItem("lesd_admin") || ""; } catch (e) { return ""; }
+        }
+
+        function authHeaders() {
+            const s = adminSecret();
+            return s ? { "X-Admin-Secret": s } : {};
+        }
+
+        function ago(iso) {
+            try {
+                const d = new Date(iso);
+                const s = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+                if (s < 60) return s + "s ago";
+                if (s < 3600) return Math.floor(s / 60) + "m ago";
+                return Math.floor(s / 3600) + "h ago";
+            } catch (e) { return iso; }
+        }
+
+        async function refresh() {
+            try {
+                const r = await fetch("/v1/fleet", { headers: authHeaders() });
+                if (!r.ok) throw new Error("HTTP " + r.status);
+                const data = await r.json();
+                const main = document.getElementById("main");
+                const count = document.getElementById("count");
+                count.textContent = data.machines.length ? "  ·  " + data.machines.length : "";
+                if (!data.machines.length) {
+                    main.innerHTML = '<div class="empty">No machines yet. Tap "Add machine" to pair one.</div>';
+                    return;
+                }
+                main.innerHTML = data.machines.map(m => `
+                    <div class="card">
+                        <div class="row">
+                            <h2>${escapeHtml(m.label || m.hostname)}</h2>
+                            <span><span class="dot ${m.status}"></span> ${escapeHtml(m.status)}</span>
+                        </div>
+                        <div class="meta">
+                            <span class="badge">${escapeHtml(m.os)}</span>
+                            <span>${escapeHtml(m.ip)}</span>
+                            <span>${ago(m.last_seen)}</span>
+                        </div>
+                    </div>
+                `).join("");
+            } catch (e) {
+                document.getElementById("main").innerHTML = '<div class="empty">Could not load fleet: ' + escapeHtml(String(e)) + '</div>';
+            }
+        }
+
+        function escapeHtml(s) {
+            return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+        }
+
+        document.getElementById("addBtn").addEventListener("click", async () => {
+            const modal = document.getElementById("modal");
+            const err = document.getElementById("m-err");
+            err.textContent = "";
+            try {
+                const r = await fetch("/v1/pair/start", {
+                    method: "POST",
+                    headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                    body: JSON.stringify({})
+                });
+                if (!r.ok) throw new Error("HTTP " + r.status + " — set admin secret in URL hash #secret=...");
+                const data = await r.json();
+                document.getElementById("m-code").textContent = data.code;
+                document.getElementById("m-curl").textContent = data.install_oneliner;
+                const qr = await fetch("/v1/pair/qr?token=" + encodeURIComponent(data.token), { headers: authHeaders() });
+                document.getElementById("m-qr").textContent = qr.ok ? await qr.text() : "(qr unavailable)";
+                modal.classList.add("show");
+            } catch (e) {
+                err.textContent = String(e);
+                modal.classList.add("show");
+            }
+        });
+        document.getElementById("m-close").addEventListener("click", () => document.getElementById("modal").classList.remove("show"));
+        document.getElementById("m-copy").addEventListener("click", async () => {
+            const t = document.getElementById("m-curl").textContent;
+            try { await navigator.clipboard.writeText(t); } catch (e) {}
+        });
+
+        refresh();
+        setInterval(refresh, 5000);
+    </script>
+</body>
+</html>
