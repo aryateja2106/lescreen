@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>LeScreen Fleet</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
     <style>
         :root { color-scheme: dark; }
         * { box-sizing: border-box; }
@@ -50,21 +51,55 @@
         .modal h2 { margin: 0 0 8px; font-size: 18px; }
         .modal .code { font: 22px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; padding: 10px 0; color: #fff; }
         .modal pre { background: #050505; border: 1px solid #1a1a1a; border-radius: 8px; padding: 10px; white-space: pre; overflow-x: auto; font: 11px/1 ui-monospace, monospace; color: #ddd; }
-        .modal .qr { font: 10px/0.5 ui-monospace, monospace; white-space: pre; color: #fff; background: #000; padding: 8px; border-radius: 8px; overflow: auto; }
+        .modal .qr { display: block; width: 100%; max-width: 320px; height: auto; margin: 8px auto; padding: 8px; background: #fff; border-radius: 8px; image-rendering: pixelated; }
         .modal button { background: #fff; color: #000; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
         .modal .close { background: #1a1a1a; color: #ccc; }
         .modal .actions { display: flex; gap: 8px; margin-top: 12px; justify-content: flex-end; }
         .err { color: #ff6b6b; font-size: 13px; margin-top: 8px; }
+        header .actions { display: flex; gap: 8px; }
+        header .secondary { background: #1a1a1a; color: #fff; }
+        .term-modal {
+            display: none; position: fixed; inset: 0; background: #000; z-index: 20;
+            flex-direction: column; padding: 0;
+        }
+        .term-modal.show { display: flex; }
+        .term-modal .bar {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 10px 14px; background: #0a0a0a; border-bottom: 1px solid #1a1a1a;
+            color: #f5f5f5; font-size: 14px;
+        }
+        .term-modal .bar button { background: #1a1a1a; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; font-weight: 600; cursor: pointer; }
+        .term-modal .term-host { flex: 1; padding: 8px; overflow: hidden; background: #000; }
+        .term-modal .xterm { height: 100%; }
+        .term-status { font-size: 12px; color: #888; }
+        .term-status.ok { color: #2ecc71; }
+        .term-status.err { color: #ff6b6b; }
     </style>
 </head>
 <body>
     <header>
         <div><h1>LeScreen Fleet<span class="count" id="count"></span></h1></div>
-        <button id="addBtn">Add machine</button>
+        <div class="actions">
+            <button class="secondary" id="termBtn">Terminal</button>
+            <button id="addBtn">Add machine</button>
+        </div>
     </header>
     <main id="main">
         <div class="empty" id="empty">Loading fleet…</div>
     </main>
+
+    <div class="term-modal" id="term-modal">
+        <div class="bar">
+            <div>
+                <strong>Hub Terminal</strong>
+                <span class="term-status" id="term-status">disconnected</span>
+            </div>
+            <div>
+                <button id="term-close">Close</button>
+            </div>
+        </div>
+        <div class="term-host" id="term-host"></div>
+    </div>
 
     <div class="modal-backdrop" id="modal">
         <div class="modal">
@@ -74,7 +109,7 @@
             <div>Run this on the target machine:</div>
             <pre id="m-curl">—</pre>
             <div>Or scan with the agent app:</div>
-            <div class="qr" id="m-qr">—</div>
+            <img class="qr" id="m-qr" alt="QR code" />
             <div class="err" id="m-err"></div>
             <div class="actions">
                 <button class="close" id="m-close">Close</button>
@@ -83,6 +118,8 @@
         </div>
     </div>
 
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
     <script>
         function adminSecret() {
             const m = (location.hash || "").match(/secret=([^&]+)/);
@@ -156,8 +193,18 @@
                 const data = await r.json();
                 document.getElementById("m-code").textContent = data.code;
                 document.getElementById("m-curl").textContent = data.install_oneliner;
+                const qrImg = document.getElementById("m-qr");
+                qrImg.src = "";
+                qrImg.alt = "loading QR…";
                 const qr = await fetch("/v1/pair/qr?token=" + encodeURIComponent(data.token), { headers: authHeaders() });
-                document.getElementById("m-qr").textContent = qr.ok ? await qr.text() : "(qr unavailable)";
+                if (qr.ok) {
+                    const blob = await qr.blob();
+                    qrImg.src = URL.createObjectURL(blob);
+                    qrImg.alt = "Scan to pair";
+                } else {
+                    qrImg.removeAttribute("src");
+                    qrImg.alt = "(qr unavailable)";
+                }
                 modal.classList.add("show");
             } catch (e) {
                 err.textContent = String(e);
@@ -169,6 +216,102 @@
             const t = document.getElementById("m-curl").textContent;
             try { await navigator.clipboard.writeText(t); } catch (e) {}
         });
+
+        // ---- Terminal (xterm.js + lesd PTY WS) -----------------------------
+        let term = null;
+        let termSocket = null;
+        let termFit = null;
+        let termRO = null;
+
+        function termStatus(text, kind) {
+            const el = document.getElementById("term-status");
+            el.textContent = text;
+            el.className = "term-status" + (kind ? " " + kind : "");
+        }
+
+        function openTerminal() {
+            if (typeof Terminal === "undefined") {
+                alert("xterm.js failed to load (cdn blocked?). Refresh.");
+                return;
+            }
+            const modal = document.getElementById("term-modal");
+            modal.classList.add("show");
+            const host = document.getElementById("term-host");
+            host.innerHTML = "";
+            term = new Terminal({
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                fontSize: 13,
+                theme: { background: "#000000", foreground: "#f5f5f5", cursor: "#2ecc71" },
+                cursorBlink: true,
+                convertEol: true,
+                scrollback: 5000,
+            });
+            try {
+                termFit = new FitAddon.FitAddon();
+                term.loadAddon(termFit);
+            } catch (e) { termFit = null; }
+            term.open(host);
+            try { termFit && termFit.fit(); } catch (e) {}
+
+            const proto = location.protocol === "https:" ? "wss:" : "ws:";
+            const secret = encodeURIComponent(adminSecret());
+            const url = `${proto}//${location.host}/v1/term/local?secret=${secret}`;
+            termStatus("connecting…");
+            try {
+                termSocket = new WebSocket(url);
+            } catch (e) {
+                termStatus("connect failed", "err");
+                return;
+            }
+            termSocket.onopen = () => {
+                termStatus("connected", "ok");
+                sendResize();
+            };
+            termSocket.onmessage = (ev) => {
+                try {
+                    const msg = JSON.parse(ev.data);
+                    if (typeof msg.o === "string") term.write(msg.o);
+                    else if (typeof msg.e === "number") {
+                        term.write(`\r\n\x1b[33m[exited ${msg.e}]\x1b[0m\r\n`);
+                        termStatus("exited " + msg.e, "err");
+                    }
+                } catch (_) { /* ignore */ }
+            };
+            termSocket.onclose = () => termStatus("disconnected", "err");
+            termSocket.onerror = () => termStatus("error", "err");
+
+            term.onData((data) => {
+                if (termSocket && termSocket.readyState === 1) {
+                    termSocket.send(JSON.stringify({ i: data }));
+                }
+            });
+
+            termRO = new ResizeObserver(() => {
+                try { termFit && termFit.fit(); sendResize(); } catch (e) {}
+            });
+            termRO.observe(host);
+        }
+
+        function sendResize() {
+            if (!term || !termSocket || termSocket.readyState !== 1) return;
+            const cols = term.cols || 80;
+            const rows = term.rows || 24;
+            termSocket.send(JSON.stringify({ r: { cols, rows } }));
+        }
+
+        function closeTerminal() {
+            const modal = document.getElementById("term-modal");
+            modal.classList.remove("show");
+            try { termSocket && termSocket.close(); } catch (e) {}
+            try { termRO && termRO.disconnect(); } catch (e) {}
+            try { term && term.dispose(); } catch (e) {}
+            termSocket = null; term = null; termFit = null; termRO = null;
+            termStatus("disconnected");
+        }
+
+        document.getElementById("termBtn").addEventListener("click", openTerminal);
+        document.getElementById("term-close").addEventListener("click", closeTerminal);
+        // ---------------------------------------------------------------------
 
         refresh();
         setInterval(refresh, 5000);

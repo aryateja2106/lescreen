@@ -150,7 +150,8 @@ async fn cmd_serve(
         .with_context(|| format!("create data dir {}", data_dir.display()))?;
     let machine_id = machine::load_or_create_machine_id(&data_dir)?;
     let store = Store::open(&data_dir.join("lesd.db"))?;
-    let state = AppState::new(store, admin_secret, machine_id.clone());
+    let mut state = AppState::new(store, admin_secret, machine_id.clone());
+    state.set_data_dir(data_dir.clone());
     let advertised = public_url.unwrap_or_else(|| format!("http://{bind}:{port}"));
     state.set_public_url(advertised.clone());
     let ip: IpAddr = bind.parse().context("parse --bind as IP address")?;

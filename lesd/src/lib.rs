@@ -20,6 +20,7 @@ pub mod machine;
 pub mod pair;
 pub mod server;
 pub mod store;
+pub mod term;
 
 use serde::{Deserialize, Serialize};
 

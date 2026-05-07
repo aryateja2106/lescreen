@@ -14,15 +14,17 @@ name = "lesd"
 path = "src/lib.rs"
 
 [dependencies]
-axum = { version = "0.7", features = ["macros"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "time", "net"] }
+axum = { version = "0.7", features = ["macros", "ws"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "time", "net", "io-util", "process"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+portable-pty = "0.8"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
 base64 = "0.22"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }

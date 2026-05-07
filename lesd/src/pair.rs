@@ -2,6 +2,7 @@
 //! and ASCII QR rendering for the terminal.
 
 use base64::Engine;
+use qrcode::render::svg::Color as SvgColor;
 use qrcode::QrCode;
 use rand::Rng;
 
@@ -46,6 +47,20 @@ pub fn install_oneliner(hub_url: &str, token: &str, label: Option<&str>) -> Stri
         tok = token,
         label = label_arg,
     )
+}
+
+/// Render a QR code for the given payload as a scannable SVG image.
+/// Returns an empty string if generation fails.
+pub fn svg_qr(payload: &str) -> String {
+    let Ok(code) = QrCode::new(payload.as_bytes()) else {
+        return String::new();
+    };
+    code.render()
+        .min_dimensions(320, 320)
+        .quiet_zone(true)
+        .dark_color(SvgColor("#000000"))
+        .light_color(SvgColor("#ffffff"))
+        .build()
 }
 
 /// Render a QR code for the given payload as block-character ASCII suitable

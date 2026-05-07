@@ -43,11 +43,62 @@ if [ -z "$HUB" ] || [ -z "$TOKEN" ]; then
     exit 1
 fi
 
-if ! command -v cargo >/dev/null 2>&1; then
-    cat >&2 <<MSG
-install.sh: cargo not found on PATH.
+detect_target() {
+    local os arch
+    case "$(uname -s)" in
+        Linux)  os="linux" ;;
+        Darwin) os="macos" ;;
+        *) os="unknown" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64)  arch="x86_64" ;;
+        aarch64|arm64) arch="aarch64" ;;
+        *) arch="unknown" ;;
+    esac
+    echo "lesd-${os}-${arch}"
+}
 
-lesd v0 installs from source via cargo. Install Rust first:
+install_via_download() {
+    local target_name="$1"
+    local dest="$HOME/.local/bin/lesd"
+    mkdir -p "$HOME/.local/bin"
+    echo "==> downloading prebuilt $target_name from $HUB"
+    if ! curl -fSL "$HUB/dl/$target_name" -o "$dest.tmp"; then
+        echo "install.sh: download failed for $HUB/dl/$target_name" >&2
+        return 1
+    fi
+    chmod +x "$dest.tmp"
+    mv "$dest.tmp" "$dest"
+    LESD_BIN="$dest"
+    return 0
+}
+
+install_via_cargo() {
+    echo "==> installing lesd from $GIT_URL ($BRANCH) — first build takes a few minutes"
+    if ! cargo install --git "$GIT_URL" --branch "$BRANCH" lesd; then
+        return 1
+    fi
+    LESD_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/lesd"
+    [ -x "$LESD_BIN" ] || LESD_BIN="$(command -v lesd || true)"
+    [ -n "$LESD_BIN" ] && [ -x "$LESD_BIN" ]
+}
+
+LESD_BIN=""
+TARGET="$(detect_target)"
+
+# Prefer the prebuilt binary path — works without Rust on the target machine.
+if install_via_download "$TARGET"; then
+    :
+elif command -v cargo >/dev/null 2>&1; then
+    if ! install_via_cargo; then
+        echo "install.sh: cargo install failed" >&2
+        exit 3
+    fi
+else
+    cat >&2 <<MSG
+install.sh: could not download a prebuilt binary for $TARGET, and cargo is
+not on PATH for a source build. Either ask the hub admin to publish a
+prebuilt binary at $HUB/dl/$TARGET, or install Rust:
 
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     source "\$HOME/.cargo/env"
@@ -57,16 +108,6 @@ MSG
     exit 2
 fi
 
-echo "==> installing lesd from $GIT_URL ($BRANCH) — this takes a few minutes the first time"
-if ! cargo install --git "$GIT_URL" --branch "$BRANCH" lesd; then
-    echo "install.sh: cargo install failed" >&2
-    exit 3
-fi
-
-LESD_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/lesd"
-if [ ! -x "$LESD_BIN" ]; then
-    LESD_BIN="$(command -v lesd || true)"
-fi
 if [ -z "$LESD_BIN" ] || [ ! -x "$LESD_BIN" ]; then
     echo "install.sh: lesd binary not found after install" >&2
     exit 3

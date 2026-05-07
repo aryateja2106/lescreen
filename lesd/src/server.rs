@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use axum::{
-    extract::{ConnectInfo, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -14,13 +14,14 @@ use axum::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{bearer_token, is_local_or_admin};
-use crate::pair::{ascii_qr, generate_pair, install_oneliner, PAIR_TOKEN_TTL_SECONDS};
+use crate::pair::{generate_pair, install_oneliner, svg_qr, PAIR_TOKEN_TTL_SECONDS};
 use crate::store::Store;
 use crate::{
     machine, FleetResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse,
@@ -41,6 +42,7 @@ pub struct AppState {
     pub start_instant: Instant,
     pub machine_id: String,
     pub public_url: Arc<std::sync::Mutex<String>>,
+    pub data_dir: PathBuf,
 }
 
 impl AppState {
@@ -51,7 +53,12 @@ impl AppState {
             start_instant: Instant::now(),
             machine_id,
             public_url: Arc::new(std::sync::Mutex::new(String::new())),
+            data_dir: PathBuf::from("."),
         }
+    }
+
+    pub fn set_data_dir(&mut self, path: PathBuf) {
+        self.data_dir = path;
     }
 
     pub fn set_public_url(&self, url: String) {
@@ -70,12 +77,14 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/install.sh", get(install_handler))
+        .route("/dl/:name", get(dl_handler))
         .route("/v1/health", get(health_handler))
         .route("/v1/pair/start", post(pair_start_handler))
         .route("/v1/pair/complete", post(pair_complete_handler))
         .route("/v1/pair/qr", get(pair_qr_handler))
         .route("/v1/heartbeat", post(heartbeat_handler))
         .route("/v1/fleet", get(fleet_handler))
+        .route("/v1/term/local", get(crate::term::term_local_handler))
         .layer(TraceLayer::new_for_http())
         .layer(
             CorsLayer::new()
@@ -183,13 +192,65 @@ async fn pair_qr_handler(
     if !is_local_or_admin(peer, &headers, state.admin_secret_opt()) {
         return (StatusCode::UNAUTHORIZED, "local-only or admin secret required").into_response();
     }
-    let qr = ascii_qr(&q.token);
+    // Encode the FULL install one-liner so the QR is actionable on scan, not
+    // just an opaque token. Look up the token's label so the rendered command
+    // matches what `pair_start_handler` returned.
+    let label = state
+        .store
+        .lookup_pair_token(&q.token)
+        .ok()
+        .flatten()
+        .and_then(|(label, _)| label);
+    let hub = {
+        let g = state.public_url.lock().unwrap();
+        g.clone()
+    };
+    let payload = if hub.is_empty() {
+        q.token.clone()
+    } else {
+        install_oneliner(&hub, &q.token, label.as_deref())
+    };
+    let svg = svg_qr(&payload);
+    if svg.is_empty() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "qr render failed").into_response();
+    }
     (
         StatusCode::OK,
-        [("content-type", "text/plain; charset=utf-8")],
-        qr,
+        [
+            ("content-type", "image/svg+xml; charset=utf-8"),
+            ("cache-control", "no-store"),
+        ],
+        svg,
     )
         .into_response()
+}
+
+async fn dl_handler(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    // Whitelist: only allow `lesd-<os>-<arch>` filenames. No path traversal.
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        || name.contains("..")
+        || !name.starts_with("lesd-")
+    {
+        return (StatusCode::BAD_REQUEST, "invalid binary name").into_response();
+    }
+    let path = state.data_dir.join("binaries").join(&name);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/octet-stream"),
+                ("content-disposition", "attachment"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, format!("binary not staged: {name}")).into_response(),
+    }
 }
 
 async fn pair_complete_handler(
