@@ -5,20 +5,31 @@ as a **hub** that exposes a tiny HTTP fleet API plus a mobile-first web UI. On
 target machines it runs as an **agent** that pairs once with the hub and then
 heartbeats every 30 seconds.
 
-This is the throwaway-able v0. No agent spawn, no VNC bridge, no auth beyond
-bearer tokens, self-signed TLS only. v1 will harden.
+This is the throwaway-able v0. No agent spawn, no VNC bridge yet, no auth
+beyond bearer tokens, self-signed TLS only. The hub *does* embed a web
+terminal of itself (xterm.js + WS PTY) for connection-quality testing. v1
+hardens the rest.
 
 ## Install
 
-You need Rust on every machine that will run `lesd` (hub or agent). v0 builds
-from source.
+The **hub** machine needs Rust 1.83+. **Target** machines do not — they fetch
+a prebuilt binary from `<HUB>/dl/lesd-<os>-<arch>` via `install.sh`.
 
 ```bash
-# from this repo
+# from this repo (hub side)
 cd /path/to/lescreen
 cargo install --path lesd
 # or run without installing
 cargo run -p lesd -- serve
+```
+
+To regenerate the prebuilt Linux binary served at `/dl/lesd-linux-x86_64`:
+
+```bash
+docker run --rm --platform linux/amd64 \
+    -v "$(pwd):/volume" clux/muslrust:stable \
+    cargo build --release -p lesd
+cp target/x86_64-unknown-linux-musl/release/lesd ~/.config/lesd/binaries/lesd-linux-x86_64
 ```
 
 Data lives under `~/.config/lesd/` by default (override with `LESD_HOME`).
@@ -44,7 +55,9 @@ LESD_ADMIN_SECRET=hunter2 lesd pair --label "DataFlow VM" \
 ```
 
 `lesd pair` prints a code, an install one-liner, and an ASCII QR to **stderr**.
-Stdout receives a single JSON line you can pipe into other tools.
+Stdout receives a single JSON line you can pipe into other tools. The web UI
+modal renders a higher-quality SVG QR for phone scanning (served by
+`/v1/pair/qr`).
 
 Example output:
 
@@ -59,9 +72,10 @@ Example output:
     [ascii qr]
 ```
 
-Paste the one-liner on the target machine. It runs `cargo install` from this
-git repo, then `lesd join`. Within 30 seconds the hub web UI shows the new
-machine as `online`.
+Paste the one-liner on the target machine. The script tries the prebuilt
+binary path first (`<HUB>/dl/lesd-<os>-<arch>`); only if that fails does it
+fall back to `cargo install --git`. Within 30 seconds the hub web UI shows
+the new machine as `online`.
 
 ## Run as an agent (manually)
 
@@ -92,11 +106,13 @@ Environment overrides: `LESD_HOME`, `LESD_ADMIN_SECRET`, `LESD_PUBLIC_URL`.
 | `GET`  | `/v1/health`         | none |
 | `POST` | `/v1/pair/start`     | local-only OR `X-Admin-Secret` |
 | `POST` | `/v1/pair/complete`  | bearer pair token |
-| `GET`  | `/v1/pair/qr?token=` | local-only OR `X-Admin-Secret` |
+| `GET`  | `/v1/pair/qr?token=` | local-only OR `X-Admin-Secret` (returns `image/svg+xml`) |
 | `POST` | `/v1/heartbeat`      | bearer agent token |
 | `GET`  | `/v1/fleet`          | local-only OR `X-Admin-Secret` OR bearer agent token |
+| `GET`  | `/v1/term/local`     | local-only OR `?secret=...` (WebSocket → hub PTY) |
 | `GET`  | `/`                  | none (HTML) |
 | `GET`  | `/install.sh`        | none (shell script) |
+| `GET`  | `/dl/:name`          | none (prebuilt binary, `name = lesd-<os>-<arch>`) |
 
 "local-only" = the request originates from `127.0.0.1`/`::1`. Tailscale
 clients are not local; use the admin secret.
@@ -108,7 +124,8 @@ clients are not local; use the admin secret.
 | `lesd pair` says `is lesd serve running locally?` | Start the hub. If you're calling a remote hub, set `LESD_ADMIN_SECRET` and pass `--hub https://...`. |
 | Agent never appears in the fleet | On the agent machine: `lesd doctor`. Check that the hub URL resolves. The agent prints `heartbeat ok (Ns uptime)` on each successful beat. |
 | Web UI shows `Could not load fleet` | You opened the UI from a non-loopback origin without setting `#secret=...` in the URL. |
-| `cargo install` fails on the agent | Install Rust first: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh -s -- -y`. |
+| `cargo install` fails on the agent | Either stage a prebuilt binary at `<data_dir>/binaries/lesd-<os>-<arch>` so `install.sh` finds it under `/dl/`, or install Rust first: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh -s -- -y`. |
+| Web terminal shows `disconnected` instantly | The `?secret=` admin query did not match — confirm `LESD_ADMIN_SECRET` and that you opened `/#secret=...` from a browser session that stored it in `localStorage`. |
 | Self-signed TLS errors | v0 accepts invalid certs intentionally. v1 will require a real chain. |
 
 ## Test
@@ -131,7 +148,8 @@ lesd/
 │   ├── join.rs        # agent heartbeat loop
 │   ├── machine.rs     # identity, OS, IP
 │   ├── auth.rs        # bearer + admin secret middleware
-│   └── web/index.html # mobile-first fleet view
+│   ├── term.rs        # WS PTY for the embedded web terminal
+│   └── web/index.html # mobile-first fleet view + xterm.js terminal modal
 └── tests/
     └── integration.rs # end-to-end pair → heartbeat → fleet
 ```
